@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pack_gui.py — Docker 打包工具可视化界面（v1.4）
+pack_gui.py — Docker 打包工具可视化界面（v1.8）
 新增：取消构建、登录镜像仓库、Git 分支/标签、monorepo 子目录、构建参数、
       tar.gz 压缩、产物目录可配置与自动清理、输入校验、错误中文化
 """
@@ -37,13 +37,14 @@ DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "docker_pack_out"
 class PackApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("Docker 项目打包工具 v1.4")
+        root.title("Docker 项目打包工具 v1.8")
         root.geometry("900x860")
         root.minsize(820, 740)
 
         self.msg_queue: queue.Queue = queue.Queue()
         self.temp_dirs: list[Path] = []
         self.final_tar: Path | None = None
+        self.final_tars: list = []          # 多架构时是多个 tar（每平台一个）
         self.final_compose: Path | None = None
         self.start_time: float = 0.0
         self.building = False
@@ -104,8 +105,9 @@ class PackApp:
         # monorepo 子目录（两种模式都适用）
         ttk.Label(frm_src, text="子目录(可选):").grid(row=4, column=0, sticky="e", padx=8, pady=3)
         self.subdir_var = tk.StringVar()
-        ttk.Entry(frm_src, textvariable=self.subdir_var
-                  ).grid(row=4, column=1, columnspan=2, sticky="ew", padx=8, pady=3)
+        # 可编辑下拉框：选目录后自动扫描 monorepo 子项目填进来
+        self.subdir_box = ttk.Combobox(frm_src, textvariable=self.subdir_var, values=[""])
+        self.subdir_box.grid(row=4, column=1, columnspan=2, sticky="ew", padx=8, pady=3)
 
         frm_src.columnconfigure(0, weight=1)
         frm_src.columnconfigure(1, weight=1)
@@ -211,6 +213,9 @@ class PackApp:
         self.build_btn = ttk.Button(frm_btn, text="开始打包", command=self._start_build)
         self.build_btn.pack(side="left", padx=6)
 
+        self.preview_btn = ttk.Button(frm_btn, text="预览 Dockerfile", command=self._preview_dockerfile)
+        self.preview_btn.pack(side="left", padx=6)
+
         self.cancel_btn = ttk.Button(frm_btn, text="取消构建", command=self._cancel_build, state="disabled")
         self.cancel_btn.pack(side="left", padx=6)
 
@@ -292,6 +297,19 @@ class PackApp:
             self.local_entry.delete(0, tk.END)
             self.local_entry.insert(0, d)
             self.name_var.set(Path(d).name.lower().replace("_", "-"))
+            self._scan_subdirs(Path(d))
+
+    def _scan_subdirs(self, d: Path):
+        """扫描 monorepo 子项目，填进「子目录」下拉框；根目录本身作为第一项。"""
+        try:
+            subs = core.find_monorepo_subdirs(d)
+        except Exception:
+            subs = []
+        self.subdir_box["values"] = [""] + subs
+        if subs:
+            self._append_log(f"[mono] 发现 {len(subs)} 个子项目: {', '.join(subs[:8])}"
+                             + (" ..." if len(subs) > 8 else "")
+                             + "（可在「子目录」下拉框选择）")
 
     def _browse_outdir(self):
         d = filedialog.askdirectory(title="选择镜像产物保存目录")
@@ -513,6 +531,7 @@ class PackApp:
         self.login_btn.configure(state="disabled")
         self.status_label.configure(text="构建中...", foreground="orange")
         self.final_tar = None
+        self.final_tars = []
         self.final_compose = None
         self.start_time = time.time()
         self.building = True
@@ -536,6 +555,74 @@ class PackApp:
             daemon=True,
         )
         t.start()
+
+    def _preview_dockerfile(self):
+        """只生成 Dockerfile 不构建，弹出可编辑窗口，可另存为自定义模板。"""
+        if self.building:
+            return
+        if self.src_mode.get() != "local":
+            messagebox.showinfo("提示", "预览仅支持本地目录；Git 地址请直接开始打包")
+            return
+        src = self.local_entry.get().strip()
+        if not src or not Path(src).is_dir():
+            messagebox.showerror("错误", "请选择有效的本地项目目录")
+            return
+        port_raw = self.port_var.get().strip() or "8080"
+        err = core.validate_port(port_raw)
+        if err:
+            messagebox.showerror("输入有误", err)
+            return
+        try:
+            ptype, text, logs = core.preview_dockerfile(
+                Path(src), int(port_raw), self.subdir_var.get().strip())
+        except Exception as e:
+            messagebox.showerror("生成失败", str(e))
+            return
+        self._show_dockerfile_dialog(ptype, text, logs)
+
+    def _show_dockerfile_dialog(self, ptype: str, text: str, logs: list):
+        win = tk.Toplevel(self.root)
+        win.title(f"Dockerfile 预览 — {ptype}")
+        win.geometry("760x620")
+        win.transient(self.root)
+
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=8, pady=6)
+        ttk.Label(top, text=f"识别为: {ptype}").pack(side="left")
+        if logs:
+            ttk.Label(top, text="  " + " | ".join(logs[-4:]), foreground="gray").pack(side="left")
+
+        body = ttk.Frame(win)
+        body.pack(fill="both", expand=True, padx=8, pady=4)
+        txt = tk.Text(body, wrap="none", font=("Consolas", 10))
+        scroll = ttk.Scrollbar(body, command=txt.yview)
+        txt.configure(yscrollcommand=scroll.set)
+        txt.insert("1.0", text)
+        txt.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        status = ttk.Label(win, text="可以直接改；改完点「另存为自定义模板」，下次同类型项目会优先用它。注意保留 {port} 等占位符。",
+                           foreground="gray")
+        status.pack(anchor="w", padx=8)
+
+        def save():
+            try:
+                fp = core.save_template_override(ptype, txt.get("1.0", tk.END))
+            except ValueError as e:
+                messagebox.showerror("保存失败", str(e), parent=win)
+                return
+            status.configure(text=f"已保存: {fp}")
+            messagebox.showinfo("已保存", f"已保存为自定义模板：\n{fp}\n\n下次构建该类型项目时会优先使用它。", parent=win)
+
+        def reset():
+            removed = core.remove_template_override(ptype)
+            messagebox.showinfo("完成", "已删除自定义模板，恢复内置模板" if removed else "当前没有自定义模板", parent=win)
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=8, pady=6)
+        ttk.Button(btns, text="另存为自定义模板", command=save).pack(side="left")
+        ttk.Button(btns, text="恢复内置模板", command=reset).pack(side="left", padx=6)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right")
 
     def _cancel_build(self):
         if not self.building:
@@ -564,7 +651,7 @@ class PackApp:
 
             assert source_dir is not None
 
-            final_tar = core.build_and_export(
+            final_tars = core.build_and_export(
                 source_dir=source_dir,
                 image_name=opts["name"],
                 tag=opts["tag"],
@@ -581,6 +668,8 @@ class PackApp:
                 should_cancel=lambda: self.cancel_requested,
             )
 
+            self.final_tars = list(final_tars)
+            final_tar = final_tars[0]
             self.final_tar = final_tar
 
             # 生成 compose
@@ -608,6 +697,7 @@ class PackApp:
 
             self._log(f"=== 全部完成，产物: {final_tar} ===")
             self.msg_queue.put(("done", {"tar": str(final_tar),
+                                         "tars": [str(p) for p in final_tars],
                                          "compose": str(compose_path) if compose_path else None}))
         except core.BuildCancelled:
             self._log("[cancel] 构建已取消")
@@ -713,6 +803,17 @@ class PackApp:
     def _download_tar(self):
         if not self.final_tar or not self.final_tar.exists():
             messagebox.showwarning("提示", "还没有可下载的文件")
+            return
+        if len(self.final_tars) > 1:
+            # 多架构：每个平台一个 tar，选一个目录全部拷过去
+            d = filedialog.askdirectory(title="选择多架构镜像文件的保存目录")
+            if not d:
+                return
+            for fp in self.final_tars:
+                if fp.exists():
+                    shutil.copy2(fp, Path(d) / fp.name)
+            self._append_log(f"[save] 已保存 {len(self.final_tars)} 个文件到: {d}")
+            messagebox.showinfo("完成", f"已保存 {len(self.final_tars)} 个架构镜像到:\n{d}\n\n每个文件用 docker load -i <文件名> 在对应架构机器上导入。")
             return
         dest = filedialog.asksaveasfilename(
             initialfile=self.final_tar.name,

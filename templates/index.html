@@ -106,7 +106,7 @@
     </div>
     <div class="row">
       <label style="min-width:80px">子目录</label>
-      <input type="text" id="subdir" placeholder="可选，monorepo 项目相对源码根目录的子目录">
+      <input type="text" id="subdir" list="subdir_list" placeholder="可选，monorepo 项目相对源码根目录的子目录"><datalist id="subdir_list"></datalist>
     </div>
   </div>
 
@@ -160,7 +160,21 @@
     <button class="btn btn-orange" id="btn_cancel" disabled onclick="cancelBuild()">取消构建</button>
     <button class="btn btn-blue" id="btn_download" disabled onclick="downloadTar()">下载镜像文件</button>
     <button class="btn btn-blue" id="btn_compose" disabled onclick="downloadCompose()">下载 compose</button>
+    <button class="btn btn-gray" id="btn_preview" onclick="previewDockerfile()">预览 Dockerfile</button>
     <span class="status" id="status">就绪</span>
+  </div>
+  <div class="hint" id="extra_downloads" style="margin:0 0 6px 0"></div>
+
+  <div class="card" id="preview_card" style="display:none">
+    <h3>Dockerfile 预览（可直接编辑；确认无误再构建，或另存为模板）</h3>
+    <div class="hint" id="preview_meta"></div>
+    <textarea id="preview_text" rows="18" spellcheck="false" style="width:100%;font-family:Consolas,monospace;font-size:12px"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="btn btn-primary" onclick="saveAsTemplate()">另存为自定义模板</button>
+      <button class="btn btn-gray" onclick="resetTemplate()">恢复内置模板</button>
+      <button class="btn btn-gray" onclick="hidePreview()">关闭</button>
+      <span class="hint" id="preview_status" style="margin:0"></span>
+    </div>
   </div>
 
   <div class="card">
@@ -269,10 +283,87 @@ async function uploadZip() {
     document.getElementById('local_path').value = data.path;
     setStatus('zip 已解压，路径已填入', 'done');
     logLine('[upload] zip 已解压到：' + data.path);
+    fillSubdirs(data.subdirs || []);
   } catch (e) {
     alert('上传失败：' + e.message);
     setStatus('上传失败', 'error');
   }
+}
+
+// ---------- Dockerfile 预览 / 自定义模板 ----------
+
+let previewType = '';
+
+// monorepo 子项目自动发现：填进「子目录」输入框的下拉候选
+function fillSubdirs(list) {
+  const dl = document.getElementById('subdir_list');
+  dl.innerHTML = '';
+  (list || []).forEach(function (d) {
+    const o = document.createElement('option');
+    o.value = d;
+    dl.appendChild(o);
+  });
+  if (list && list.length) logLine('[mono] 发现 ' + list.length + ' 个子项目目录，可在「子目录」输入框下拉选择');
+}
+
+function hidePreview() {
+  document.getElementById('preview_card').style.display = 'none';
+}
+
+async function previewDockerfile() {
+  const path = document.getElementById('local_path').value.trim();
+  if (!path) { alert('请先上传 zip 并解压，或填写服务器目录路径'); return; }
+  setStatus('生成 Dockerfile...', 'running');
+  try {
+    const resp = await fetch('/api/preview', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        path: path,
+        port: document.getElementById('img_port').value,
+        subdir: document.getElementById('subdir').value.trim()
+      })
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      alert('预览失败：' + (data.error || resp.status));
+      setStatus('预览失败', 'error');
+      return;
+    }
+    previewType = data.type;
+    document.getElementById('preview_card').style.display = 'block';
+    document.getElementById('preview_text').value = data.dockerfile;
+    document.getElementById('preview_meta').textContent =
+      '识别为：' + data.type + '　' + (data.logs || []).join(' ');
+    fillSubdirs(data.subdirs || []);
+    document.getElementById('preview_status').textContent = '';
+    setStatus('Dockerfile 已生成', 'done');
+  } catch (e) {
+    setStatus('预览失败: ' + e.message, 'error');
+  }
+}
+
+async function saveAsTemplate() {
+  const content = document.getElementById('preview_text').value;
+  const resp = await fetch('/api/template', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ action: 'save', type: previewType, content: content })
+  });
+  const data = await resp.json();
+  document.getElementById('preview_status').textContent =
+    resp.ok ? ('已保存为自定义模板：' + data.path) : ('保存失败：' + (data.error || resp.status));
+}
+
+async function resetTemplate() {
+  const resp = await fetch('/api/template', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ action: 'reset', type: previewType })
+  });
+  const data = await resp.json();
+  document.getElementById('preview_status').textContent =
+    resp.ok ? (data.removed ? '已删除自定义模板，恢复内置模板' : '当前没有自定义模板') : ('操作失败：' + (data.error || resp.status));
 }
 
 // ---------- 构建 ----------
@@ -395,6 +486,7 @@ async function pollStatus() {
     document.getElementById('btn_download').disabled = false;
     if (data.has_compose) document.getElementById('btn_compose').disabled = false;
     setStatus('✓ 构建完成，可下载', 'done');
+    renderExtraDownloads(data.tar_files || []);
   } else if (data.status === 'error') {
     stopPoll();
     setButtonsRunning(false);
@@ -419,6 +511,25 @@ function authQuery() {
 function downloadTar() {
   if (!currentJob) return;
   window.location.href = '/api/download/' + currentJob + authQuery();
+}
+
+// 多架构产物是多个 tar（每个平台一个），逐个给下载链接
+function renderExtraDownloads(files) {
+  const box = document.getElementById('extra_downloads');
+  box.innerHTML = '';
+  if (!files || files.length <= 1) return;
+  const tip = document.createElement('span');
+  tip.textContent = '多架构产物共 ' + files.length + ' 个（可分别 docker load）： ';
+  box.appendChild(tip);
+  files.forEach((name, i) => {
+    const a = document.createElement('a');
+    let q = 'index=' + i;
+    if (getToken()) q += '&token=' + encodeURIComponent(getToken());
+    a.href = '/api/download/' + currentJob + '?' + q;
+    a.textContent = name;
+    a.style.marginRight = '12px';
+    box.appendChild(a);
+  });
 }
 
 function downloadCompose() {
